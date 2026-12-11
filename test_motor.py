@@ -11,6 +11,7 @@ from PIL import Image
 from tavily import TavilyClient
 from ics import Calendar, Event
 from fpdf import FPDF
+import requests
 
 load_dotenv()
 client_gemini = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
@@ -91,76 +92,95 @@ def _extraer_precio(texto: str) -> float:
     return 999999.0
 
 
-def agente_cotizador(sustancia: str, gramaje: str, ciudad: str = "Guadalajara") -> list:
-    """Agente 2: Busca precios exclusivamente en farmacias de México."""
-    palabra_clave = sustancia.lower().split()[0]
+def _buscar_en_google(query: str, ciudad: str = "Guadalajara") -> list:
+    """Consulta Google real en México usando Serper.dev."""
+    url = "https://google.serper.dev/search"
+    payload = {
+        "q": query,
+        "gl": "mx",
+        "hl": "es",
+        "location": f"{ciudad}, Mexico",
+        "num": 8
+    }
+    headers = {
+        "X-API-KEY": os.getenv("SERPER_API_KEY"),
+        "Content-Type": "application/json"
+    }
+    resp = requests.post(url, json=payload, headers=headers, timeout=10)
+    resp.raise_for_status()
+    return resp.json().get("organic", [])
 
-    query = f'"{sustancia}" {gramaje} precio MXN'
-    resultado = client_tavily.search(
-        query=query,
-        search_depth="basic",
-        max_results=8,
-        include_domains=[
-            "farmaciasdesimilares.com",
-            "fahorro.com",
-            "farmaciasguadalajara.com",
-            "farmaciasanpablo.com.mx",
-            "benavides.com.mx",
-            "prixz.com",
-            "vitau.mx",
-            "farmalisto.com.mx",
-            "walmart.com.mx",
-        ],
+
+def agente_cotizador(sustancia: str, gramaje: str, ciudad: str = "Guadalajara") -> list:
+    """Agente 2: Busca precios reales en farmacias de México vía Google."""
+    palabra_clave = sustancia.lower().split()[0]
+    dominios_mx = (
+        "farmaciasdesimilares.com",
+        "fahorro.com",
+        "farmaciasguadalajara.com",
+        "farmaciasanpablo.com.mx",
+        "benavides.com.mx",
+        "prixz.com",
+        "vitau.mx",
+        "walmart.com.mx",
+        "bodegaaurrera.com.mx",
+        "lacomer.com.mx"
     )
 
-    encontrados = []
-    urls_vistas = set()
-    for r in resultado.get("results", []):
-        url = r.get("url", "")
-        if url in urls_vistas:
-            continue
-        urls_vistas.add(url)
+    query = f'{sustancia} {gramaje} precio farmacia {ciudad}'
+    resultados = _buscar_en_google(query, ciudad=ciudad)
 
+    encontrados = []
+    for r in resultados:
+        link = r.get("link", "")
         titulo = r.get("title", "")
-        contenido = r.get("content", "")
-        if palabra_clave in titulo.lower():
-            precio_num = _extraer_precio(titulo + " " + contenido)
-            encontrados.append({
-                "tienda_titulo": titulo,
-                "url": url,
-                "precio_num": precio_num,
-                "precio_texto": f"${precio_num:,.2f} MXN" if precio_num < 999999 else "Ver precio en tienda",
-            })
+        snippet = r.get("snippet", "")
+
+        # Filtrar para priorizar farmacias mexicanas y evitar otros países
+        if not any(dom in link.lower() for dom in dominios_mx):
+            continue
+        if palabra_clave not in (titulo + " " + snippet).lower():
+            continue
+
+        # Serper a veces trae el precio directo de Google en "price" o "priceRange"
+        precio_num = 999999.0
+        if r.get("price"):
+            precio_num = _extraer_precio(str(r.get("price")))
+        if precio_num == 999999.0:
+            precio_num = _extraer_precio(titulo + " " + snippet)
+
+        encontrados.append({
+            "tienda_titulo": titulo,
+            "url": link,
+            "precio_num": precio_num,
+            "precio_texto": f"${precio_num:,.2f} MXN" if precio_num < 999999 else "Ver precio en tienda",
+        })
 
     encontrados.sort(key=lambda x: x["precio_num"])
     return encontrados[:3]
 
+
 def agente_cotizador_estudios(nombre_estudio: str, ciudad: str = "Guadalajara") -> list:
-    """Busca precios de estudios de laboratorio en clínicas de México."""
-    query = f'"{nombre_estudio}" precio estudio laboratorio {ciudad} Mexico'
-    resultado = client_tavily.search(
-        query=query,
-        search_depth="basic",
-        max_results=5,
-        include_domains=[
-            "salud-digna.org",
-            "chopo.com.mx",
-            "olab.com.mx",
-            "lapi.com.mx",
-            "polanco.mx"
-        ]
-    )
+    """Busca precios de estudios de laboratorio en clínicas de México vía Google."""
+    dominios_lab = ("salud-digna.org", "chopo.com.mx", "olab.com.mx", "lapi.com.mx", "polanco.mx")
+    query = f'{nombre_estudio} precio estudio laboratorio {ciudad}'
+    resultados = _buscar_en_google(query, ciudad=ciudad)
+
     encontrados = []
-    for r in resultado.get("results", []):
+    for r in resultados:
+        link = r.get("link", "")
+        if not any(dom in link.lower() for dom in dominios_lab):
+            continue
         titulo = r.get("title", "")
-        contenido = r.get("content", "")
-        precio_num = _extraer_precio(titulo + " " + contenido)
+        snippet = r.get("snippet", "")
+        precio_num = _extraer_precio(titulo + " " + snippet)
         encontrados.append({
             "tienda_titulo": titulo,
-            "url": r.get("url"),
+            "url": link,
             "precio_num": precio_num,
-            "precio_texto": f"${precio_num:,.2f}" if precio_num < 999999 else "Ver precio en laboratorio"
+            "precio_texto": f"${precio_num:,.2f} MXN" if precio_num < 999999 else "Ver precio en laboratorio",
         })
+
     encontrados.sort(key=lambda x: x["precio_num"])
     return encontrados[:3]
 
