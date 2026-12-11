@@ -1,26 +1,30 @@
 import os
 import re
 import json
+import io
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from PIL import Image
 from tavily import TavilyClient
-import io
+from ics import Calendar, Event
+from fpdf import FPDF
 
 load_dotenv()
 client_gemini = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 client_tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
 
 def agente_lector(imagen_input) -> dict:
-    """Agente 1: Lee la receta desde bytes o ruta de archivo."""
+    """Agente 1: Detecta automáticamente recetas, órdenes de estudios y resultados de laboratorio."""
     if isinstance(imagen_input, bytes):
         imagen = Image.open(io.BytesIO(imagen_input))
     else:
         imagen = Image.open(imagen_input)
     
     prompt = """
-    Eres un médico experto en lectura de recetas. Analiza la imagen y extrae TODOS los medicamentos.
+    Eres un médico experto. Analiza la imagen y detecta qué contiene (puede ser una receta con medicamentos, una orden de estudios de laboratorio/imagen, un reporte de resultados de laboratorio, o una combinación).
     Devuelve ÚNICAMENTE un JSON válido con esta estructura exacta:
     {
       "medicamentos": [
@@ -31,12 +35,29 @@ def agente_lector(imagen_input) -> dict:
           "frecuencia_horas": 12,
           "duracion_dias": 10,
           "momento_dia": "antes_cada_alimento | despues_desayuno | noche | normal",
-          "indicaciones_simples": "Explica primero PARA QUÉ SIRVE en lenguaje sencillo y luego cómo tomarlo (ej. Sirve para controlar la acidez estomacal. Tomar 1 tableta cada 12 horas por 6 semanas)."
+          "indicaciones_simples": "Explica primero PARA QUÉ SIRVE en lenguaje sencillo y luego cómo tomarlo."
         }
       ],
-      "notas_generales": "resumen corto o citas pendientes"
+      "estudios": [
+        {
+          "nombre_estudio": "ej. Biometría hemática completa",
+          "para_que_sirve": "Explicación sencilla de qué revisa este estudio.",
+          "preparacion": "ej. Ayuno de 8 horas (o 'Sin preparación especial')"
+        }
+      ],
+      "resultados_lab": [
+        {
+          "parametro": "ej. Glucosa en ayuno",
+          "valor": "ej. 135 mg/dL (Alto)",
+          "estado": "normal | alto | bajo",
+          "explicacion": "Explicación sencilla y tranquila de qué significa este resultado sin diagnosticar."
+        }
+      ],
+      "notas_generales": "resumen corto, citas pendientes o recomendación de llevar resultados a su médico"
     }
     Reglas:
+    - Si algún apartado no aplica en la imagen, deja su lista vacía [].
+    - En resultados_lab, prioriza los valores fuera de rango (alto/bajo) y los más importantes.
     - Si dice 'antes de cada alimento', pon frecuencia_horas: null, duracion_dias: 31 (si dice 1 mes) y momento_dia: 'antes_cada_alimento'.
     - Si dice 'después del desayuno', pon frecuencia_horas: 24 y momento_dia: 'despues_desayuno'.
     - Si dice 'por la noche al acostarse', pon frecuencia_horas: 24 y momento_dia: 'noche'.
@@ -57,7 +78,7 @@ def _extraer_precio(texto: str) -> float:
     for c in coincidencias:
         try:
             val = float(c.replace(",", ""))
-            if val > 5:  # Ignorar números sueltos muy pequeños
+            if val > 5:
                 precios.append(val)
         except ValueError:
             pass
@@ -99,20 +120,41 @@ def agente_cotizador(sustancia: str, gramaje: str, ciudad: str = "Guadalajara") 
                 })
         return encontrados
 
-    # 1. Intento en farmacias comerciales principales
     opciones = _buscar(usar_dominios=True)
-    
-    # 2. Si no encontró nada (ej. Linezolid), busca en farmacias especializadas de México
     if not opciones:
         opciones = _buscar(usar_dominios=False)
 
-    # Ordenar del más barato al más caro
     opciones.sort(key=lambda x: x["precio_num"])
     return opciones[:3]
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-from ics import Calendar, Event
-from fpdf import FPDF
+
+def agente_cotizador_estudios(nombre_estudio: str, ciudad: str = "Guadalajara") -> list:
+    """Busca precios de estudios de laboratorio en clínicas de México."""
+    query = f'"{nombre_estudio}" precio estudio laboratorio {ciudad} Mexico'
+    resultado = client_tavily.search(
+        query=query,
+        search_depth="basic",
+        max_results=5,
+        include_domains=[
+            "salud-digna.org",
+            "chopo.com.mx",
+            "olab.com.mx",
+            "lapi.com.mx",
+            "polanco.mx"
+        ]
+    )
+    encontrados = []
+    for r in resultado.get("results", []):
+        titulo = r.get("title", "")
+        contenido = r.get("content", "")
+        precio_num = _extraer_precio(titulo + " " + contenido)
+        encontrados.append({
+            "tienda_titulo": titulo,
+            "url": r.get("url"),
+            "precio_num": precio_num,
+            "precio_texto": f"${precio_num:,.2f}" if precio_num < 999999 else "Ver precio en laboratorio"
+        })
+    encontrados.sort(key=lambda x: x["precio_num"])
+    return encontrados[:3]
 
 def _parse_hora(hora_str: str, default_h: int, default_m: int):
     try:
@@ -143,7 +185,7 @@ def procesar_receta(
     h_com, m_com = _parse_hora(comida, 14, 30)
     h_cen, m_cen = _parse_hora(cena, 20, 30)
 
-    # Configurar PDF con márgenes limpios
+    # Configurar PDF
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -151,10 +193,11 @@ def procesar_receta(
     pdf.cell(0, 10, "MediClara - Guia de Tratamiento y Precios", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(100, 100, 100)
-    pdf.cell(0, 6, f"Ciudad: {ciudad} | Esta guia facilita la lectura de tu receta.", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 6, f"Ciudad: {ciudad} | Esta guia facilita la lectura de tu receta o estudio.", new_x="LMARGIN", new_y="NEXT")
     pdf.set_text_color(0, 0, 0)
     pdf.ln(5)
 
+    # --- Medicamentos ---
     for med in datos.get("medicamentos", []):
         nombre = med.get("nombre_receta", "Medicamento")
         sustancia = med.get("sustancia_activa", nombre)
@@ -170,24 +213,21 @@ def procesar_receta(
             "opciones": opciones
         })
 
-        # Título del medicamento en PDF
         pdf.set_x(10)
         pdf.set_font("Helvetica", "B", 12)
-        pdf.set_text_color(15, 118, 110) # Verde azulado
+        pdf.set_text_color(15, 118, 110)
         pdf.cell(0, 8, f"{nombre} ({sustancia})".encode("latin-1", "replace").decode("latin-1"), new_x="LMARGIN", new_y="NEXT")
         
-        # Indicaciones
         pdf.set_x(10)
         pdf.set_font("Helvetica", "", 10)
         pdf.set_text_color(0, 0, 0)
         pdf.multi_cell(0, 6, indicacion.encode("latin-1", "replace").decode("latin-1"))
         pdf.ln(1)
 
-        # Precios con enlace clickeable
         for op in opciones:
             pdf.set_x(14)
             pdf.set_font("Helvetica", "U", 9)
-            pdf.set_text_color(0, 102, 204) # Azul enlace
+            pdf.set_text_color(0, 102, 204)
             titulo_corto = op["tienda_titulo"][:65]
             linea = f"-> {op['precio_texto']} - {titulo_corto}"
             pdf.cell(0, 6, linea.encode("latin-1", "replace").decode("latin-1"), link=op["url"], new_x="LMARGIN", new_y="NEXT")
@@ -195,7 +235,6 @@ def procesar_receta(
         pdf.set_text_color(0, 0, 0)
         pdf.ln(4)
 
-        # Eventos en Calendario (.ics)
         dias = med.get("duracion_dias") or 7
         if momento == "antes_cada_alimento":
             for d in range(dias):
@@ -228,10 +267,61 @@ def procesar_receta(
                 e.duration = timedelta(minutes=15)
                 cal.events.add(e)
 
+    # --- Estudios solicitados ---
+    estudios_web = []
+    for est in datos.get("estudios", []):
+        nombre_est = est.get("nombre_estudio", "Estudio")
+        opciones_est = agente_cotizador_estudios(nombre_est, ciudad=ciudad)
+        estudios_web.append({
+            "nombre": nombre_est,
+            "para_que_sirve": est.get("para_que_sirve", ""),
+            "preparacion": est.get("preparacion", ""),
+            "opciones": opciones_est
+        })
+
+    if estudios_web:
+        pdf.set_x(10)
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_text_color(15, 118, 110)
+        pdf.cell(0, 8, "Estudios de Laboratorio Solicitados", new_x="LMARGIN", new_y="NEXT")
+        for est in estudios_web:
+            pdf.set_x(10)
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.set_text_color(0, 0, 0)
+            pdf.cell(0, 7, est["nombre"].encode("latin-1", "replace").decode("latin-1"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_x(10)
+            pdf.set_font("Helvetica", "", 9)
+            pdf.multi_cell(0, 5, f"{est['para_que_sirve']} (Preparacion: {est['preparacion']})".encode("latin-1", "replace").decode("latin-1"))
+            for op in est["opciones"]:
+                pdf.set_x(14)
+                pdf.set_font("Helvetica", "U", 9)
+                pdf.set_text_color(0, 102, 204)
+                pdf.cell(0, 6, f"-> {op['precio_texto']} - {op['tienda_titulo'][:60]}".encode("latin-1", "replace").decode("latin-1"), link=op["url"], new_x="LMARGIN", new_y="NEXT")
+            pdf.set_text_color(0, 0, 0)
+            pdf.ln(2)
+
+    # --- Resultados de laboratorio ---
+    resultados_lab = datos.get("resultados_lab", [])
+    if resultados_lab:
+        pdf.set_x(10)
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_text_color(15, 118, 110)
+        pdf.cell(0, 8, "Resumen de Resultados de Laboratorio", new_x="LMARGIN", new_y="NEXT")
+        for res in resultados_lab:
+            pdf.set_x(10)
+            pdf.set_font("Helvetica", "B", 10)
+            pdf.set_text_color(0, 0, 0)
+            pdf.cell(0, 6, f"{res['parametro']}: {res['valor']}".encode("latin-1", "replace").decode("latin-1"), new_x="LMARGIN", new_y="NEXT")
+            pdf.set_x(10)
+            pdf.set_font("Helvetica", "", 9)
+            pdf.multi_cell(0, 5, res["explicacion"].encode("latin-1", "replace").decode("latin-1"))
+            pdf.ln(2)
+
     if notas:
         pdf.set_x(10)
         pdf.ln(2)
         pdf.set_font("Helvetica", "B", 10)
+        pdf.set_text_color(0, 0, 0)
         pdf.multi_cell(0, 6, f"Notas importantes: {notas}".encode("latin-1", "replace").decode("latin-1"))
 
-    return medicamentos_web, notas, str(cal).encode("utf-8"), bytes(pdf.output())
+    return medicamentos_web, estudios_web, resultados_lab, notas, str(cal).encode("utf-8"), bytes(pdf.output())

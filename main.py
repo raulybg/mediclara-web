@@ -1,13 +1,9 @@
 import base64
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 
-# Importa tu función principal desde test_motor.py
-# Asegúrate de que procesar_receta(imagen_bytes) devuelva:
-# (lista_medicamentos, notas_str, bytes_ics, bytes_pdf)
 from test_motor import procesar_receta
 
 app = FastAPI(title="MediClara Web")
@@ -34,7 +30,7 @@ async def procesar_imagen(
     imagen_bytes = await file.read()
     
     try:
-        medicamentos, notas, ics_bytes, pdf_bytes = procesar_receta(
+        medicamentos, estudios, resultados_lab, notas, ics_bytes, pdf_bytes = procesar_receta(
             imagen_bytes,
             ciudad=ciudad,
             hora_primera=hora_primera,
@@ -45,6 +41,8 @@ async def procesar_imagen(
         return {
             "ok": True,
             "medicamentos": medicamentos,
+            "estudios": estudios,
+            "resultados_lab": resultados_lab,
             "notas": notas,
             "ics_b64": base64.b64encode(ics_bytes).decode("utf-8"),
             "pdf_b64": base64.b64encode(pdf_bytes).decode("utf-8"),
