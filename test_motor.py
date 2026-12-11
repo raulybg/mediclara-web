@@ -92,9 +92,11 @@ def _extraer_precio(texto: str) -> float:
     return 999999.0
 
 
-def _buscar_shopping_google(query: str) -> list:
-    """Consulta Google Shopping en México vía Serper.dev para obtener precios reales vigentes."""
-    url = "https://google.serper.dev/shopping"
+from urllib.parse import urlparse
+
+def _buscar_en_google(query: str) -> list:
+    """Consulta Google México vía Serper.dev."""
+    url = "https://google.serper.dev/search"
     payload = {
         "q": query,
         "gl": "mx",
@@ -107,55 +109,78 @@ def _buscar_shopping_google(query: str) -> list:
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=10)
     resp.raise_for_status()
-    return resp.json().get("shopping", [])
+    return resp.json().get("organic", [])
 
 
 def agente_cotizador(nombre_receta: str, sustancia: str, gramaje: str, ciudad: str = "Guadalajara") -> list:
-    """Agente 2: Busca precios reales en Google Shopping México, respetando presentación y sin repetir tienda."""
-    # Detectar presentación para no mezclar jarabe con tabletas
+    """Agente 2: Busca precios reales en farmacias de México sin repetir cadena."""
+    palabra_clave = sustancia.lower().split()[0]
+
     texto_receta = nombre_receta.lower()
     presentacion = ""
     if any(p in texto_receta for p in ("jarabe", "suspension", "suspensión", "solucion", "solución")):
-        presentacion = "suspension jarabe"
+        presentacion = "suspension"
     elif any(p in texto_receta for p in ("tableta", "capsula", "cápsula", "comprimido")):
         presentacion = "tabletas"
 
-    query = f"{sustancia} {gramaje} {presentacion} farmacia Mexico".strip()
-    resultados = _buscar_shopping_google(query)
+    dominios_mx = (
+        "farmaciasdesimilares.com",
+        "fahorro.com",
+        "farmaciasguadalajara.com",
+        "farmaciasanpablo.com.mx",
+        "benavides.com.mx",
+        "prixz.com",
+        "vitau.mx",
+        "farmalisto.com.mx",
+        "walmart.com.mx",
+        "bodegaaurrera.com.mx"
+    )
+
+    # Sin ciudad en la query para que Google no favorezca solo a "Farmacias Guadalajara"
+    query = f'{sustancia} {gramaje} {presentacion} precio MXN'.strip()
+    resultados = _buscar_en_google(query)
 
     encontrados = []
-    tiendas_vistas = set()
+    dominios_vistos = set()
 
     for r in resultados:
-        tienda = r.get("source", "").strip()
         link = r.get("link", "")
         titulo = r.get("title", "")
-        precio_str = r.get("price", "")
+        snippet = r.get("snippet", "")
 
-        if not link or not precio_str:
+        # 1. Solo farmacias mexicanas
+        if not any(dom in link.lower() for dom in dominios_mx):
             continue
 
-        # Evitar repetir la misma farmacia (ej. 3 veces Farmacias Guadalajara)
-        tienda_key = tienda.lower()
-        if tienda_key in tiendas_vistas:
+        # 2. Exigir que la sustancia esté en el título
+        if palabra_clave not in titulo.lower():
             continue
 
-        # Si busca jarabe, descartar resultados que digan tabletas/cápsulas
+        # 3. Evitar mezclar jarabe con tabletas
         titulo_low = titulo.lower()
-        if presentacion == "suspension jarabe" and any(x in titulo_low for x in ("tableta", "cápsula", "capsula", "comprimido")):
+        if presentacion == "suspension" and any(x in titulo_low for x in ("tableta", "cápsula", "capsula", "comprimido")):
             continue
         if presentacion == "tabletas" and any(x in titulo_low for x in ("jarabe", "suspensión", "suspension", "gotas")):
             continue
 
-        precio_num = _extraer_precio(precio_str)
-        if precio_num < 999999:
-            tiendas_vistas.add(tienda_key)
-            encontrados.append({
-                "tienda_titulo": f"{tienda} | {titulo}",
-                "url": link,
-                "precio_num": precio_num,
-                "precio_texto": f"${precio_num:,.2f} MXN",
-            })
+        # 4. Máximo 1 resultado por farmacia (para tener variedad real)
+        dominio_base = urlparse(link).netloc.replace("www.", "")
+        if dominio_base in dominios_vistos:
+            continue
+        dominios_vistos.add(dominio_base)
+
+        precio_num = 999999.0
+        if r.get("price"):
+            precio_num = _extraer_precio(str(r.get("price")))
+        if precio_num == 999999.0:
+            precio_num = _extraer_precio(titulo + " " + snippet)
+
+        encontrados.append({
+            "tienda_titulo": titulo,
+            "url": link,
+            "precio_num": precio_num,
+            "precio_texto": f"${precio_num:,.2f} MXN" if precio_num < 999999 else "Ver precio en tienda",
+        })
 
     encontrados.sort(key=lambda x: x["precio_num"])
     return encontrados[:3]
