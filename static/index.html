@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MediClara - Tu Receta Clara</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen pb-12">
+
+  <header class="bg-teal-600 text-white p-4 shadow-md sticky top-0 z-10">
+    <h1 class="text-xl font-bold text-center">💊 MediClara</h1>
+    <p class="text-xs text-teal-100 text-center">Entiende tu receta y compara precios al instante</p>
+  </header>
+
+  <main class="max-w-md mx-auto p-4 space-y-6">
+    
+    <!-- Configuración de horarios y ciudad -->
+    <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
+      <h2 class="text-sm font-bold text-slate-700">⚙️ Configura tus horarios y ciudad</h2>
+      <div class="grid grid-cols-2 gap-3 text-xs">
+        <div>
+          <label class="block text-slate-500 mb-1">Ciudad</label>
+          <input id="ciudad" type="text" value="Guadalajara" class="w-full border border-slate-200 rounded-lg p-2">
+        </div>
+        <div>
+          <label class="block text-slate-500 mb-1">Primera toma</label>
+          <input id="horaPrimera" type="time" value="08:00" class="w-full border border-slate-200 rounded-lg p-2">
+        </div>
+        <div>
+          <label class="block text-slate-500 mb-1">Desayuno</label>
+          <input id="desayuno" type="time" value="08:30" class="w-full border border-slate-200 rounded-lg p-2">
+        </div>
+        <div>
+          <label class="block text-slate-500 mb-1">Comida</label>
+          <input id="comida" type="time" value="14:30" class="w-full border border-slate-200 rounded-lg p-2">
+        </div>
+        <div class="col-span-2">
+          <label class="block text-slate-500 mb-1">Cena</label>
+          <input id="cena" type="time" value="20:30" class="w-full border border-slate-200 rounded-lg p-2">
+        </div>
+      </div>
+    </div>
+
+    <!-- Botón de cámara / subida -->
+    <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 text-center space-y-4">
+      <label for="fotoInput" class="block w-full bg-teal-600 hover:bg-teal-700 active:scale-95 transition text-white font-semibold py-4 px-6 rounded-xl cursor-pointer shadow">
+        📸 Tomar foto o subir receta
+      </label>
+      <input id="fotoInput" type="file" accept="image/*" class="hidden" onchange="subirReceta(this)">
+      <p class="text-xs text-slate-400">Asegúrate de que la receta tenga buena luz y sea legible.</p>
+    </div>
+
+    <!-- Indicador de carga -->
+    <div id="loader" class="hidden text-center py-8 space-y-3">
+      <div class="animate-spin rounded-full h-10 w-10 border-4 border-teal-600 border-t-transparent mx-auto"></div>
+      <p class="text-sm font-medium text-slate-600">Analizando receta y buscando precios...</p>
+    </div>
+
+    <!-- Resultados -->
+    <div id="resultados" class="hidden space-y-4">
+      
+      <!-- Botones de descarga -->
+      <div class="grid grid-cols-2 gap-3">
+        <button id="btnIcs" class="bg-blue-600 text-white text-sm font-semibold py-3 px-4 rounded-xl shadow active:scale-95">
+          📅 Calendario (.ics)
+        </button>
+        <button id="btnPdf" class="bg-rose-600 text-white text-sm font-semibold py-3 px-4 rounded-xl shadow active:scale-95">
+          📄 Guía (.pdf)
+        </button>
+      </div>
+
+      <!-- Notas médicas -->
+      <div id="notasBox" class="hidden bg-amber-50 border-l-4 border-amber-400 p-3 rounded-r-xl text-sm text-amber-900"></div>
+
+      <!-- Lista de medicamentos -->
+      <div id="listaMeds" class="space-y-4"></div>
+    </div>
+
+  </main>
+
+  <script>
+    async function subirReceta(input) {
+      if (!input.files || !input.files[0]) return;
+
+      const formData = new FormData();
+      formData.append("file", input.files[0]);
+      formData.append("ciudad", document.getElementById("ciudad").value || "Guadalajara");
+      formData.append("hora_primera", document.getElementById("horaPrimera").value || "08:00");
+      formData.append("desayuno", document.getElementById("desayuno").value || "08:30");
+      formData.append("comida", document.getElementById("comida").value || "14:30");
+      formData.append("cena", document.getElementById("cena").value || "20:30");
+
+      document.getElementById("loader").classList.remove("hidden");
+      document.getElementById("resultados").classList.add("hidden");
+
+      try {
+        const res = await fetch("/procesar", { method: "POST", body: formData });
+        const data = await res.json();
+
+        if (!res.ok) throw new Error(data.detail || "Error en el servidor");
+
+        renderResultados(data);
+      } catch (err) {
+        alert("Hubo un problema: " + err.message);
+      } finally {
+        document.getElementById("loader").classList.add("hidden");
+      }
+    }
+
+    function renderResultados(data) {
+      const lista = document.getElementById("listaMeds");
+      lista.innerHTML = "";
+
+      if (data.notas) {
+        const notasBox = document.getElementById("notasBox");
+        notasBox.textContent = "📌 Notas: " + data.notas;
+        notasBox.classList.remove("hidden");
+      }
+
+      data.medicamentos.forEach(med => {
+        const preciosHtml = (med.opciones || []).map(op => `
+          <a href="${op.url}" target="_blank" class="flex justify-between items-center p-2 bg-slate-50 rounded-lg border border-slate-100 hover:bg-teal-50 text-xs">
+            <span class="truncate pr-2 text-slate-700">${op.tienda_titulo}</span>
+            <span class="font-bold text-teal-700 shrink-0">${op.precio_texto}</span>
+          </a>
+        `).join("");
+
+        lista.innerHTML += `
+          <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-2">
+            <h2 class="font-bold text-slate-900">${med.nombre}</h2>
+            <p class="text-xs text-slate-600">${med.indicacion}</p>
+            <div class="pt-2 space-y-1.5">${preciosHtml || '<p class="text-xs text-slate-400">Sin precios encontrados</p>'}</div>
+          </div>
+        `;
+      });
+
+      document.getElementById("btnIcs").onclick = () => descargarB64(data.ics_b64, "tratamiento.ics", "text/calendar");
+      document.getElementById("btnPdf").onclick = () => descargarB64(data.pdf_b64, "guia_medicamentos.pdf", "application/pdf");
+      document.getElementById("resultados").classList.remove("hidden");
+    }
+
+    function descargarB64(b64, filename, mime) {
+      const byteCharacters = atob(b64);
+      const byteNumbers = new Array(byteCharacters.length);
+      for (let i = 0; i < byteCharacters.length; i++) {
+        byteNumbers[i] = byteCharacters.charCodeAt(i);
+      }
+      const byteArray = new Uint8Array(byteNumbers);
+      const blob = new Blob([byteArray], { type: mime });
+      const url = URL.createObjectURL(blob);
+
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  </script>
+</body>
+</html>
