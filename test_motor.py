@@ -72,82 +72,68 @@ def agente_lector(imagen_input) -> dict:
     return json.loads(response.text)
 
 def _extraer_precio(texto: str) -> float:
-    """Busca precios reales en MXN ignorando abonos, monederos, envíos o formatos extranjeros."""
-    # Eliminar frases trampa comunes en farmacias mexicanas
+    """Extrae el primer precio válido en MXN ignorando descuentos, puntos o miles extranjeros."""
     texto_limpio = re.sub(
-        r"(abona|monedero|env[ií]o|ahorra|msi|meses sin intereses|desde)\s*[^.\n]{0,25}",
+        r"(abona|monedero|env[ií]o|ahorra\w*|msi|meses|cuota|puntos|menores a|mayores a)\s*[^.\n]{0,30}",
         " ",
         texto,
         flags=re.IGNORECASE,
     )
-    # Evitar capturar miles con punto de otros países (ej. $17.951 en Chile)
-    coincidencias = re.findall(r"\$\s?([\d,]+(?:\.\d{1,2})?)(?!\d)", texto_limpio)
-    precios = []
+    # Evita cortar números con formato de miles con punto (ej. $29.999 o $74.200)
+    coincidencias = re.findall(r"\$\s?([\d,]+(?:\.\d{1,2})?)(?!\.\d{3})(?!\d)", texto_limpio)
     for c in coincidencias:
         try:
             val = float(c.replace(",", ""))
-            # En México casi ningún medicamento de caja cuesta menos de $25 MXN
-            if val >= 25.0:
-                precios.append(val)
+            if 30.0 <= val <= 15000.0:
+                return val
         except ValueError:
             pass
-    return min(precios) if precios else 999999.0
+    return 999999.0
 
 
 def agente_cotizador(sustancia: str, gramaje: str, ciudad: str = "Guadalajara") -> list:
     """Agente 2: Busca precios exclusivamente en farmacias de México."""
     palabra_clave = sustancia.lower().split()[0]
-    dominios_extranjeros = (".cl/", ".ar/", ".co/", ".pe/", ".ec/", ".es/", ".uy/", ".ve/")
 
-    def _buscar(usar_dominios: bool) -> list:
-        query = f'"{sustancia}" {gramaje} precio MXN farmacia Mexico'
-        kwargs = {
-            "query": query,
-            "search_depth": "basic",
-            "max_results": 6,
-        }
-        if usar_dominios:
-            kwargs["include_domains"] = [
-                "farmaciasdesimilares.com",
-                "fahorro.com",
-                "farmaciasguadalajara.com",
-                "farmaciasanpablo.com.mx",
-                "benavides.com.mx",
-                "prixz.com",
-                "vitau.mx",
-                "farmalisto.com.mx",
-                "walmart.com.mx",
-            ]
+    query = f'"{sustancia}" {gramaje} precio MXN'
+    resultado = client_tavily.search(
+        query=query,
+        search_depth="basic",
+        max_results=8,
+        include_domains=[
+            "farmaciasdesimilares.com",
+            "fahorro.com",
+            "farmaciasguadalajara.com",
+            "farmaciasanpablo.com.mx",
+            "benavides.com.mx",
+            "prixz.com",
+            "vitau.mx",
+            "farmalisto.com.mx",
+            "walmart.com.mx",
+        ],
+    )
 
-        resultado = client_tavily.search(**kwargs)
-        encontrados = []
-        for r in resultado.get("results", []):
-            url = r.get("url", "")
-            # Rechazar cualquier página de otro país
-            if any(ext in url.lower() for ext in dominios_extranjeros):
-                continue
+    encontrados = []
+    urls_vistas = set()
+    for r in resultado.get("results", []):
+        url = r.get("url", "")
+        if url in urls_vistas:
+            continue
+        urls_vistas.add(url)
 
-            titulo = r.get("title", "")
-            contenido = r.get("content", "")
-            if palabra_clave in titulo.lower():
-                precio_num = _extraer_precio(titulo + " " + contenido)
-                encontrados.append({
-                    "tienda_titulo": titulo,
-                    "url": url,
-                    "precio_num": precio_num,
-                    "precio_texto": f"${precio_num:,.2f} MXN" if precio_num < 999999 else "Ver precio en tienda",
-                })
-        return encontrados
+        titulo = r.get("title", "")
+        contenido = r.get("content", "")
+        if palabra_clave in titulo.lower():
+            precio_num = _extraer_precio(titulo + " " + contenido)
+            encontrados.append({
+                "tienda_titulo": titulo,
+                "url": url,
+                "precio_num": precio_num,
+                "precio_texto": f"${precio_num:,.2f} MXN" if precio_num < 999999 else "Ver precio en tienda",
+            })
 
-    # 1. Intento en farmacias mexicanas conocidas
-    opciones = _buscar(usar_dominios=True)
-
-    # 2. Respaldo filtrado (sin aceptar dominios extranjeros)
-    if not opciones:
-        opciones = _buscar(usar_dominios=False)
-
-    opciones.sort(key=lambda x: x["precio_num"])
-    return opciones[:3]
+    encontrados.sort(key=lambda x: x["precio_num"])
+    return encontrados[:3]
 
 def agente_cotizador_estudios(nombre_estudio: str, ciudad: str = "Guadalajara") -> list:
     """Busca precios de estudios de laboratorio en clínicas de México."""
